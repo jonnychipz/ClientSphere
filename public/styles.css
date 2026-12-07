@@ -834,6 +834,11 @@ select {
 .typing span:nth-child(3){ animation-delay: 0.4s; }
 @keyframes blink { 0%,80%,100%{ opacity: 0.25; } 40%{ opacity: 1; } }
 
+.typing-note { display: none; font-size: 13px; color: var(--muted); font-style: italic; margin-bottom: 6px; }
+.typing-note.show { display: block; }
+
+.suggested-questions .chip { font-size: 12px; }
+
 /* ---------- Composer ---------- */
 .composer {
   display: flex;

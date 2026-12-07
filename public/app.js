@@ -230,10 +230,70 @@ function addMessage(role, text, citations) {
 function addTyping() {
   const wrap = document.createElement("div");
   wrap.className = "msg bot";
-  wrap.innerHTML = '<div class="bubble"><div class="typing"><span></span><span></span><span></span></div></div>';
+  wrap.innerHTML = '<div class="bubble"><div class="typing-note"></div><div class="typing"><span></span><span></span><span></span></div></div>';
   els.messages.appendChild(wrap);
   els.messages.scrollTop = els.messages.scrollHeight;
   return wrap;
+}
+// Replace the silent wait behind the three dots with a short line of "train of
+// thought" so a slow data-agent query doesn't feel like dead air.
+function setTypingNote(typingWrap, text) {
+  const note = typingWrap?.querySelector(".typing-note");
+  if (!note) return;
+  note.textContent = text;
+  note.classList.add("show");
+  els.messages.scrollTop = els.messages.scrollHeight;
+}
+
+// Small clickable chips under a bot reply suggesting natural next questions.
+function renderSuggestedQuestions(bubble, questions) {
+  if (!bubble || !questions?.length) return;
+  const chips = document.createElement("div");
+  chips.className = "chips suggested-questions";
+  questions.forEach((question) => {
+    const button = document.createElement("button");
+    button.className = "chip";
+    button.type = "button";
+    button.textContent = question;
+    button.addEventListener("click", () => sendMessage(question));
+    chips.appendChild(button);
+  });
+  bubble.appendChild(chips);
+  els.messages.scrollTop = els.messages.scrollHeight;
+}
+
+// ---------- "thinking out loud" filler while a data-agent query is in flight ----------
+// Live Fabric questions route through an orchestrator that can take many seconds
+// (up to its tool timeout), so without this the avatar just sits idle behind three
+// dots. These lines show in the typing bubble and, in voice mode, are spoken by the
+// avatar so the user stays engaged with what it's doing while it waits for data.
+const THINKING_LINES_LIVE = [
+  ["Let me check the live Fabric data for that.", "One moment, querying the shopfloor sensors now.", "Give me a second, I'm pulling the latest readings."],
+  ["Still working through the Fabric query, almost there.", "This one's touching a few data sources, bear with me.", "The orchestrator's routing this to the right specialist."],
+  ["Thanks for your patience, nearly done pulling the numbers.", "Just finalising the figures now."],
+];
+const THINKING_LINES_GENERAL = [
+  ["Good question, let me check the evidence on that.", "One moment while I pull that together.", "Let me think that through."],
+];
+// Escalating delays (ms) at which a fresh filler line may play if the response
+// still hasn't arrived — longer and more tiers for the slower live data-agent mode.
+const THINKING_DELAYS_LIVE = [2200, 9000, 20000];
+const THINKING_DELAYS_GENERAL = [2600];
+
+function scheduleThinkingFiller(generation, typingWrap, timers, canSpeakFiller) {
+  const isLive = Boolean(currentModeDefinition().isLive);
+  const tiers = isLive ? THINKING_LINES_LIVE : THINKING_LINES_GENERAL;
+  const delays = isLive ? THINKING_DELAYS_LIVE : THINKING_DELAYS_GENERAL;
+  delays.forEach((delay, index) => {
+    const timer = setTimeout(() => {
+      if (generation !== state.generation || !state.busy) return;
+      const options = tiers[index] || tiers[tiers.length - 1];
+      const line = options[Math.floor(Math.random() * options.length)];
+      setTypingNote(typingWrap, line);
+      if (canSpeakFiller()) speak(line);
+    }, delay);
+    timers.push(timer);
+  });
 }
 
 // ---------- chat ----------
@@ -295,6 +355,11 @@ async function runChat(prompt, opts = {}) {
   state.busy = true;
   const typing = opts.onReply ? null : addTyping();
   els.sendBtn.disabled = true;
+  const canSpeakFiller = () => state.voiceOn && (state.avatarLive || state.voiceFallback) && opts.speak !== false;
+  const thinkingTimers = [];
+  // Only narrate "thinking" for a real, user-visible question — not internal
+  // system prompts (greeting, brief/recap kickoffs) or silent onReply calls.
+  if (typing && opts.userText) scheduleThinkingFiller(generation, typing, thinkingTimers, canSpeakFiller);
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -325,8 +390,9 @@ async function runChat(prompt, opts = {}) {
     if (opts.onReply) {
       opts.onReply(data);
     } else {
-      addMessage("bot", data.reply, data.citations);
-      if (data.responseMode === "brief" && state.voiceOn && (state.avatarLive || state.voiceFallback) && opts.speak !== false) speak(data.reply);
+      const bubble = addMessage("bot", data.reply, data.citations);
+      renderSuggestedQuestions(bubble, data.suggestedQuestions);
+      if (data.responseMode === "brief" && canSpeakFiller()) speak(data.reply);
     }
   } catch (err) {
     if (typing) typing.remove();
@@ -334,6 +400,7 @@ async function runChat(prompt, opts = {}) {
     if (opts.onReply) opts.onReply({ error: err.message });
     else addMessage("bot", "⚠️ Network error: " + err.message);
   } finally {
+    thinkingTimers.forEach(clearTimeout);
     if (generation !== state.generation) return;
     state.busy = false;
     els.sendBtn.disabled = false;
@@ -365,13 +432,68 @@ function kickoffGreeting() {
 
 // Strip citation markers / markdown so the avatar speaks naturally
 function speakable(text) {
-  return text
+  return simplifyDatesForSpeech(text)
     .replace(/\[\d+\]/g, "")
     .replace(/\|/g, " ")
     .replace(/[*_`#>]/g, "")
     .replace(/https?:\/\/\S+/g, "")
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+// ---------- simple spoken dates/times ----------
+// The data agent (and format_user_timestamps) writes dates on screen as
+// "28 Aug 2026, 12:25:03 BST (UTC+01:00 · Europe/London)" for precision and
+// auditability. That reads awkwardly aloud, so for speech only we turn it into
+// "today/yesterday/the 28th of August" plus a simple 12-hour clock time.
+const SPOKEN_MONTH_NAMES = {
+  Jan: "January", Feb: "February", Mar: "March", Apr: "April",
+  May: "May", Jun: "June", Jul: "July", Aug: "August",
+  Sep: "September", Oct: "October", Nov: "November", Dec: "December",
+};
+
+function ordinalWord(n) {
+  const suffixes = ["th", "st", "nd", "rd"];
+  const v = n % 100;
+  return `${n}${suffixes[(v - 20) % 10] || suffixes[v] || suffixes[0]}`;
+}
+
+function spokenClockTime(hour24, minute) {
+  const period = hour24 >= 12 ? "PM" : "AM";
+  let hour12 = hour24 % 12;
+  if (hour12 === 0) hour12 = 12;
+  return minute === 0 ? `${hour12} ${period}` : `${hour12}:${String(minute).padStart(2, "0")} ${period}`;
+}
+
+function spokenDatePhrase(day, monthAbbr, year, now) {
+  const monthName = SPOKEN_MONTH_NAMES[monthAbbr];
+  if (!monthName) return null;
+  const date = new Date(year, Object.keys(SPOKEN_MONTH_NAMES).indexOf(monthAbbr), day);
+  const startOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((startOf(date) - startOf(now)) / 86400000);
+  if (diffDays === 0) return "today";
+  if (diffDays === -1) return "yesterday";
+  if (diffDays === 1) return "tomorrow";
+  return year === now.getFullYear()
+    ? `the ${ordinalWord(day)} of ${monthName}`
+    : `the ${ordinalWord(day)} of ${monthName}, ${year}`;
+}
+
+function simplifyDatesForSpeech(text, now = new Date()) {
+  // "DD Mon YYYY, HH:MM[:SS] [ZONE] (UTC+hh:mm · Region/City)" — the formatter's output.
+  let out = text.replace(
+    /\b(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}), (\d{2}):(\d{2})(?::\d{2})?[^(]*\(UTC[+-]\d{2}:\d{2}[^)]*\)/g,
+    (match, dayStr, monthAbbr, yearStr, hourStr, minuteStr) => {
+      const dayPhrase = spokenDatePhrase(Number(dayStr), monthAbbr, Number(yearStr), now);
+      return dayPhrase ? `${dayPhrase} at ${spokenClockTime(Number(hourStr), Number(minuteStr))}` : match;
+    },
+  );
+  // A bare "DD Mon YYYY" date (no time) left over elsewhere in the reply.
+  out = out.replace(
+    /\b(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})\b/g,
+    (match, dayStr, monthAbbr, yearStr) => spokenDatePhrase(Number(dayStr), monthAbbr, Number(yearStr), now) || match,
+  );
+  return out;
 }
 
 // Stop the avatar talking immediately (barge-in or manual Stop button).
@@ -455,12 +577,13 @@ async function speak(text) {
     els.speakingBar.classList.remove("on");
     els.stopBtn.hidden = true;
     // Hand the conversation back: re-open the mic so the user can just talk —
-    // unless the user pressed Stop, or signalled they're ending the call.
+    // unless the user pressed Stop, signalled they're ending the call, or this
+    // was only a "thinking out loud" filler spoken while a reply is still in flight.
     const canReopen = state.voiceOn && (state.avatarLive || state.voiceFallback) && !state.listening &&
-      !state.stoppedManually && !state.endCall;
+      !state.stoppedManually && !state.endCall && !state.busy;
     if (canReopen) {
       setTimeout(() => {
-        if (state.voiceOn && (state.avatarLive || state.voiceFallback) && !state.listening && !state.stoppedManually && !state.endCall) startListening();
+        if (state.voiceOn && (state.avatarLive || state.voiceFallback) && !state.listening && !state.stoppedManually && !state.endCall && !state.busy) startListening();
       }, 450);
     }
   }

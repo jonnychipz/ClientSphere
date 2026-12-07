@@ -4,6 +4,21 @@ const prettySource = (name) =>
     .replace(/\.md$/, "")
     .replace(/-/g, " ");
 
+// Hidden payload the agent appends per the "Suggested follow-up questions"
+// instruction: [[SUGGESTED_QUESTIONS: Question one? | Question two?]]
+const SUGGESTED_QUESTIONS_MARKER = /\s*\[\[SUGGESTED_QUESTIONS:\s*([^\]]*)\]\]\s*/i;
+
+function extractSuggestedQuestions(text) {
+  const match = SUGGESTED_QUESTIONS_MARKER.exec(text);
+  if (!match) return { text, suggestedQuestions: [] };
+  const suggestedQuestions = match[1]
+    .split("|")
+    .map((question) => question.trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  return { text: text.replace(SUGGESTED_QUESTIONS_MARKER, ""), suggestedQuestions };
+}
+
 function webCitation(annotation) {
   try {
     const url = new URL(annotation.url);
@@ -47,12 +62,13 @@ export function renderAgentResponse(response, fileMap = {}) {
     }
   }
   if (!text) text = collectedText;
-  text = text
+  const extracted = extractSuggestedQuestions(text);
+  text = extracted.text
     .replace(/\u3010[^\u3011]*\u3011/g, "")
     .replace(/[\u3010\u3011]/g, "")
     .replace(/\[\d+\]/g, "")
     .replace(/ {2,}/g, " ")
     .replace(/ +([.,;:])/g, "$1")
     .replace(/\n{3,}/g, "\n\n");
-  return { text: text.trim(), citations };
+  return { text: text.trim(), citations, suggestedQuestions: extracted.suggestedQuestions };
 }

@@ -1073,7 +1073,7 @@ app.post("/api/chat", requireApproved(async (req, res) => {
         detail: response.error?.message || response.incomplete_details?.reason,
       });
     }
-    const { text: reply, citations } = renderAgentResponse(response, customerMetadata.fileMap || {});
+    const { text: reply, citations, suggestedQuestions } = renderAgentResponse(response, customerMetadata.fileMap || {});
     // Capture usage (don't log raw system directives verbatim — just the kind).
     const kind = /^\[\[(\w+)/.exec(message)?.[1] || (message.startsWith("[SYSTEM") ? "greeting" : "chat");
     logUsage(req.authUser.login, "chat", `${customer.id}:${agentMode}:${agentContext || kind}`);
@@ -1088,6 +1088,7 @@ app.post("/api/chat", requireApproved(async (req, res) => {
       responseMode,
       reply,
       citations,
+      suggestedQuestions,
     });
   } catch (err) {
     console.error("chat error:", err);
