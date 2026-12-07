@@ -241,6 +241,13 @@ resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-06-0
     description: 'ClientSphere customer-specific public-intelligence agents'
     displayName: 'ClientSphere'
   }
+  // Microsoft.CognitiveServices accounts reject concurrent writes to sibling
+  // child resources with a 409 RequestConflict. Without this dependsOn, ARM
+  // starts the project write in parallel with the model-deployment chain
+  // above and it reliably loses the race — chain it after the last deployment.
+  dependsOn: [
+    terraModelDeployment
+  ]
 }
 
 resource containerRegistry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
